@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="icon.png">
+<title>Ma Lecture</title>
+<style>
+:root{color-scheme:light dark}
+body{font:18px -apple-system,sans-serif;margin:0;padding:env(safe-area-inset-top) 16px calc(env(safe-area-inset-bottom) + 16px)}
+button,select,input{font:inherit;margin:6px 4px 6px 0;padding:8px}
+audio{width:100%}
+#text{font-family:Georgia,serif;line-height:1.6;max-height:38vh;overflow:auto}
+#text p{opacity:.5}#text p.on{opacity:1}
+</style>
+<script type="importmap">{"imports":{"onnxruntime-web":"https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.bundle.min.mjs"}}</script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js" crossorigin="anonymous"></script>
+</head><body>
+<h1>Ma Lecture</h1>
+<button id="dl">Charger la voix</button>
+<p id="status">La première fois : en Wi-Fi, gros téléchargement.</p>
+<label>Ajouter un livre <input type="file" id="file" accept=".epub,.pdf"></label>
+<div id="books"></div>
+<div id="reader" hidden>
+  <h2 id="title"></h2><div id="text"></div>
+  <select id="voice"></select>
+  <select id="min"><option value="1">1 min</option><option value="3" selected>3 min</option><option value="10">10 min</option></select>
+  <select id="speed"><option value="0.9">Lent</option><option value="1.05" selected>Normal</option><option value="1.25">Rapide</option></select>
+  <br><button id="back">Reculer</button><button id="go">Préparer et lire</button>
+  <audio id="audio" controls></audio>
+</div>
+<script type="module">
+import * as ort from 'onnxruntime-web';
+import { loadTextToSpeech, loadVoiceStyle, writeWavFile } from './helper.js';
+const CDN = 'https://cdn.jsdelivr.net/npm/';
+const HF = 'https://huggingface.co/supertone-oss-archive/supertonic-3/resolve/main/';
+ort.env.wasm.wasmPaths = CDN + 'onnxruntime-web@1.22.0/dist/';
+ort.env.wasm.numThreads = 1;
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const voices = ['F1','F2','F3','F4','F5','M1','M2','M3','M4','M5'];
+voices.forEach(v => $('voice').add(new Option('Voix ' + v, v)));
+let tts, book, pos = 0, start = 0, end = 0, marks = [], busy = false;
+
+if ('serviceWorker' in navigator) {
+  if (!navigator.serviceWorker.controller)
+    navigator.serviceWorker.addEventListener('controllerchange', () => location.reload());
+  navigator.serviceWorker.register('sw.js');
+}
+async function pdfLib() {
+  const base = CDN + 'pdfjs-dist@4.10.38/legacy/build/';
+  await import(base + 'pdf.worker.min.mjs');
+  return import(base + 'pdf.min.mjs');
+}
+async function loadVoice() {
+  if (tts) return;
+  say('Chargement de la voix, reste sur cette page…');
+  navigator.storage?.persist?.();
+  await pdfLib();
+  await Promise.all(voices.map(v => fetch(HF + `voice_styles/${v}.json`)));
+  const load = p => loadTextToSpeech(HF + 'onnx', { executionProviders: [p] });
+  tts = (await load('webgpu').catch(() => load('wasm'))).textToSpeech;
+  say('Voix prête.');
+}
+$('dl').onclick = () => loadVoice().catch(e => say('Erreur : ' + e.message));
+
+function split(text) {
+  const out = []; let cur = '';
+  for (const { segment } of new Intl.Segmenter('fr', { granularity: 'sentence' }).segment(text.replace(/\s+/g, ' '))) {
+    if (cur && cur.length + segment.length > 280) { out.push(cur.trim()); cur = ''; }
+    cur += segment;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+async function epub(file) {
+  const zip = await JSZip.loadAsync(file);
+  const parse = (s, type) => new DOMParser().parseFromString(s, type);
+  const xml = async p => parse(await zip.file(p).async('string'), 'application/xml');
+  const opfPath = (await xml('META-INF/container.xml')).querySelector('rootfile').getAttribute('full-path');
+  const opf = await xml(opfPath), items = {};
+  opf.querySelectorAll('item').forEach(i => items[i.getAttribute('id')] = i.getAttribute('href'));
+  let text = '';
+  for (const ref of opf.querySelectorAll('itemref')) {
+    const url = new URL(items[ref.getAttribute('idref')], new URL(opfPath, 'http://z/'));
+    const html = await zip.file(decodeURIComponent(url.pathname.slice(1)))?.async('string');
+    if (!html) continue;
+    const doc = parse(html, 'text/html');
+    doc.querySelectorAll('p,div,h1,h2,h3,li,br').forEach(e => e.append(' '));
+    text += doc.body.textContent + ' ';
+  }
+  return text;
+}
+async function pdf(file) {
+  const doc = await (await pdfLib()).getDocument({ data: await file.arrayBuffer() }).promise;
+  let text = '';
+  for (let i = 1; i <= doc.numPages; i++) {
+    const c = await (await doc.getPage(i)).getTextContent();
+    text += c.items.map(t => t.str + (t.hasEOL ? ' ' : '')).join('') + ' ';
+  }
+  return text;
+}
+
+const shelf = () => caches.open('books');
+const key = name => 'book/' + encodeURIComponent(name);
+const button = (label, fn) => Object.assign(document.createElement('button'), { textContent: label, onclick: fn });
+async function list() {
+  const c = await shelf();
+  $('books').replaceChildren(...(await c.keys()).map(k => {
+    const name = decodeURIComponent(k.url.split('/book/')[1]), row = document.createElement('div');
+    row.append(button(name, () => open(name)), button('Supprimer', async () => { await c.delete(k); list(); }));
+    return row;
+  }));
+}
+$('file').onchange = async () => {
+  const f = $('file').files[0];
+  try {
+    const passages = split(await (f.name.toLowerCase().endsWith('.pdf') ? pdf(f) : epub(f)));
+    if (!passages.length) return say('Aucun texte : PDF scanné ou livre protégé ?');
+    await (await shelf()).put(key(f.name), new Response(JSON.stringify(passages)));
+    list();
+  } catch (e) { say('Import impossible : ' + e.message); }
+};
+async function open(name) {
+  book = { name, p: await (await (await shelf()).match(key(name))).json() };
+  pos = +localStorage.getItem(name) || 0; marks = [];
+  $('audio').removeAttribute('src');
+  $('reader').hidden = false; $('title').textContent = name; show();
+}
+function show() {
+  localStorage.setItem(book.name, pos);
+  $('text').replaceChildren(...book.p.slice(pos, pos + 15).map((t, i) => {
+    const p = document.createElement('p');
+    p.textContent = t; if (!i) p.className = 'on';
+    p.onclick = () => { pos += i; show(); };
+    return p;
+  }));
+}
+$('back').onclick = () => { pos = Math.max(0, pos - 5); show(); };
+
+async function prepare() {
+  if (busy || !book) return;
+  busy = true;
+  const lock = await navigator.wakeLock?.request('screen').catch(() => null);
+  try {
+    await loadVoice();
+    const style = await loadVoiceStyle([HF + `voice_styles/${$('voice').value}.json`]);
+    const rate = tts.sampleRate, target = $('min').value * 60 * rate, parts = [];
+    let total = 0, i = pos; start = pos; marks = [];
+    while (i < book.p.length && total < target) {
+      say(`Préparation : ${Math.round(100 * total / target)} %`);
+      const { wav, duration } = await tts.call(book.p[i++], 'fr', style, 8, +$('speed').value);
+      const part = wav.slice(0, Math.floor(rate * [].concat(duration)[0]));
+      marks.push(total / rate); parts.push(part); total += part.length;
+    }
+    const all = new Float32Array(total);
+    parts.reduce((at, p) => { all.set(p, at); return at + p.length; }, 0);
+    end = i;
+    $('audio').src = URL.createObjectURL(new Blob([writeWavFile(all, rate)], { type: 'audio/wav' }));
+    say('Prêt. Si rien ne joue, touche lecture.');
+    $('audio').play().catch(() => {});
+  } catch (e) { say('Erreur : ' + e.message); }
+  finally { busy = false; lock?.release(); }
+}
+$('go').onclick = prepare;
+$('audio').ontimeupdate = () => {
+  const k = marks.findLastIndex(m => m <= $('audio').currentTime);
+  if (k >= 0 && start + k !== pos) { pos = start + k; show(); }
+};
+$('audio').onended = () => { pos = Math.min(end, book.p.length - 1); show(); if (!document.hidden && end < book.p.length) prepare(); };
+list();
+</script>
+</body></html>
